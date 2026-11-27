@@ -1,0 +1,128 @@
+name: Build & Cloud Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag name to publish as a GitHub Release (e.g. v1.0.0). Leave empty for build artifact only.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-package:
+    name: Build Windows x64 Portable Package
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile ZgmicroSoftVol.exe (x64)
+        shell: pwsh
+        run: |
+          ./Build-ZgmicroSoftVol.ps1
+          $exe = Get-Item -LiteralPath 'bin\ZgmicroSoftVol.exe'
+          Write-Host ("Compiled binary: {0} | Size: {1:N0} bytes | FileVersion: {2}" -f $exe.Name, $exe.Length, $exe.VersionInfo.FileVersion)
+
+      - name: Assemble portable ZIP & SHA256 checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $env:RUNNER_TEMP 'JblUsbVolumeControl-Portable'
+          $distDir  = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $distDir  -Force | Out-Null
+
+          # Flat portable layout: unzip and double-click ZgmicroSoftVol.exe directly
+          Copy-Item -Path 'bin\ZgmicroSoftVol.exe'               -Destination $stageDir -Force
+          Copy-Item -Path 'Manage-ZgmicroSoftVol.ps1'            -Destination $stageDir -Force
+          Copy-Item -Path 'Install-ZgmicroAutoHeal-Admin.ps1'    -Destination $stageDir -Force
+          Copy-Item -Path 'Uninstall-ZgmicroAutoHeal-Admin.ps1'  -Destination $stageDir -Force
+          Copy-Item -Path 'README.md'                            -Destination $stageDir -Force
+          Copy-Item -Path 'LICENSE'                              -Destination $stageDir -Force
+
+          $zipLatest = Join-Path $distDir 'JblUsbVolumeControl-win-x64.zip'
+          $standaloneExe = Join-Path $distDir 'ZgmicroSoftVol.exe'
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipLatest -Force
+          Copy-Item -Path 'bin\ZgmicroSoftVol.exe' -Destination $standaloneExe -Force
+
+          $tag = ''
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+              $tag = $env:GITHUB_REF_NAME
+          } elseif ('${{ inputs.release_tag }}' -ne '') {
+              $tag = '${{ inputs.release_tag }}'
+          }
+
+          $hashLines = @()
+          foreach ($f in @($zipLatest, $standaloneExe)) {
+              $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+              $hashLines += ("{0}  {1}" -f $h, (Split-Path -Leaf $f))
+          }
+
+          if ($tag -ne '') {
+              $zipVersioned = Join-Path $distDir "JblUsbVolumeControl-$tag-win-x64.zip"
+              Copy-Item -Path $zipLatest -Destination $zipVersioned -Force
+              $hv = (Get-FileHash -Path $zipVersioned -Algorithm SHA256).Hash.ToLowerInvariant()
+              $hashLines += ("{0}  JblUsbVolumeControl-$tag-win-x64.zip" -f $hv)
+          }
+
+          $sumFile = Join-Path $distDir 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllLines($sumFile, $hashLines, (New-Object System.Text.UTF8Encoding($false)))
+
+          Write-Host "Packaged artifacts:"
+          Get-ChildItem $distDir | Format-Table Name, Length -AutoSize
+
+      - name: Upload CI build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JblUsbVolumeControl-win-x64
+          path: |
+            dist/JblUsbVolumeControl-win-x64.zip
+            dist/ZgmicroSoftVol.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $notes = @(
+            "## JBL USB Volume Control $env:REL_TAG (Windows 10 / 11 x64 免编译便携版)",
+            "",
+            "专为 **JBL Flip 6 USB 有线模式（Zgmicro AUDIO, VID_0AC8&PID_9628）** 及同类固件锁死满音量的 USB 声卡打造的轻量托盘音量控制器（单 EXE 约 40 KB，零第三方依赖）。",
+            "",
+            "### 下载说明",
+            "- **完整便携包（推荐）**：下载 `JblUsbVolumeControl-win-x64.zip` 解压后，双击 `ZgmicroSoftVol.exe` 即用（内置 USB 睡眠假死自愈安装脚本）。",
+            "- **极简单文件**：如果只需要调音器本身，可直接下载 `ZgmicroSoftVol.exe` 运行。",
+            "",
+            "### 核心能力",
+            "- **底盘预衰减 + 会话级精细调音**：绕开 USB 声卡固件 `0.00 dB` 步进锁死问题，支持 `-24 / -18 / -12 / -6 dB` 四档底盘压低与 `0~100%` 细腻音量曲线，不再需要虚拟声卡。",
+            "- **独立高优先级防掉钩守护**：悬停底部任务栏滚轮直接调音（自动识别全屏游戏/视频避让）、接管键盘多媒体音量键与 `Ctrl+Alt+↑/↓`，每 45 秒及锁屏/唤醒自动刷新钩子。",
+            "- **睡眠唤醒 USB 假死自愈**：可选以管理员运行一次 `Install-ZgmicroAutoHeal-Admin.ps1`，关闭 USB 选择性暂停并注册 `pnputil` 软重置任务，唤醒无声自动恢复。"
+          ) -join "`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          [System.IO.File]::WriteAllText($notesFile, $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+          $assets = Get-ChildItem -Path 'dist\*' | ForEach-Object { $_.FullName }
+          gh release view $env:REL_TAG 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+              gh release upload $env:REL_TAG @assets --clobber
+              gh release edit $env:REL_TAG --notes-file $notesFile
+          } else {
+              gh release create $env:REL_TAG @assets --title "JBL USB Volume Control $env:REL_TAG" --notes-file $notesFile
+          }
